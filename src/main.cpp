@@ -32,8 +32,8 @@
 #include <string>
 #include <vector>
 
-#define BUILD_NUMBER 135
-#define MOD_VERSION "1.3.2"
+#define BUILD_NUMBER 136
+#define MOD_VERSION "1.3.3"
 #define MOD_WIDEN2(x) L##x
 #define MOD_WIDEN(x) MOD_WIDEN2(x)
 #define MOD_VERSION_W MOD_WIDEN(MOD_VERSION)  // one version number: the menu label had stayed at 1.2.4 through 1.3
@@ -2109,8 +2109,37 @@ static bool TakeDownBlocked(std::atomic<uint64_t>* set, UINT vk) {
 static void MarkDownBlocked(std::atomic<uint64_t>* set, UINT vk) {
     if (vk < 256) set[vk / 64].fetch_or(1ull << (vk % 64));
 }
+// 1.3.3: keys and mouse buttons the game saw go down and not yet up (raw input and window messages together). With VR on, the
+// focus fix hides a focus loss from the game, so a key held when something else takes the front (the Start menu after a Windows
+// key press, from a player's logs 2026-12-07) has its release go to that window: the game keeps the key held and Ratchet keeps
+// running. When the game is back in front, ReleaseStuckKeys sends a release for every key the game still holds that is not
+// physically held any more. Key-downs are never sent.
+static std::atomic<uint64_t> g_gameDown[4];
+static std::atomic<uint16_t> g_gameScan[256];  // make code, 0x100 for an E0 (extended) key
+static std::atomic<uint32_t> g_gameMouseDown{0};  // bit 0 left, 1 right, 2 middle, 3 X1, 4 X2
+static void SetGameDown(UINT vk, bool down, UINT scan) {
+    if (vk == 0 || vk >= 255) return;
+    if (down) {
+        g_gameDown[vk / 64].fetch_or(1ull << (vk % 64));
+        if (scan) g_gameScan[vk] = static_cast<uint16_t>(scan);
+    } else {
+        g_gameDown[vk / 64].fetch_and(~(1ull << (vk % 64)));
+    }
+}
+static void SetMouseFromRaw(USHORT f) {
+    static const USHORT downs[5] = {RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_5_DOWN};
+    static const USHORT ups[5] = {RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_UP};
+    for (int i = 0; i < 5; ++i) {
+        if (f & downs[i]) g_gameMouseDown.fetch_or(1u << i);
+        if (f & ups[i]) g_gameMouseDown.fetch_and(~(1u << i));
+    }
+}
 static UINT WINAPI HookRawData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UINT headerSize) {
     const UINT r = g_origRawData(h, cmd, data, size, headerSize);
+    if (data && cmd == RID_INPUT && r != static_cast<UINT>(-1) && r >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
+        static_cast<RAWINPUT*>(data)->header.dwType == RIM_TYPEMOUSE) {
+        SetMouseFromRaw(static_cast<RAWINPUT*>(data)->data.mouse.usButtonFlags);
+    }
     if (data && cmd == RID_INPUT && r != static_cast<UINT>(-1) && r >= sizeof(RAWINPUTHEADER) + sizeof(RAWKEYBOARD)) {
         RAWINPUT* ri = static_cast<RAWINPUT*>(data);
         if (ri->header.dwType == RIM_TYPEKEYBOARD) {
@@ -2129,6 +2158,7 @@ static UINT WINAPI HookRawData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, U
                 ++g_keysBlocked;
             } else {
                 ++g_gameKeysRaw;
+                SetGameDown(vk, !up, ri->data.keyboard.MakeCode | ((ri->data.keyboard.Flags & RI_KEY_E0) ? 0x100u : 0u));
             }
         }
     }
@@ -2170,7 +2200,21 @@ static LRESULT CALLBACK FocusWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if ((m == WM_KEYUP || m == WM_SYSKEYUP) && TakeDownBlocked(g_downBlocked, static_cast<UINT>(w))) return 0;
-    if (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) ++g_gameKeysMsg;
+    if (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) {
+        ++g_gameKeysMsg;
+        SetGameDown(static_cast<UINT>(w), m == WM_KEYDOWN || m == WM_SYSKEYDOWN, ((static_cast<UINT>(l) >> 16) & 0xff) | ((l & (1 << 24)) ? 0x100u : 0u));
+    }
+    switch (m) {
+    case WM_LBUTTONDOWN: g_gameMouseDown.fetch_or(1u); break;
+    case WM_LBUTTONUP: g_gameMouseDown.fetch_and(~1u); break;
+    case WM_RBUTTONDOWN: g_gameMouseDown.fetch_or(2u); break;
+    case WM_RBUTTONUP: g_gameMouseDown.fetch_and(~2u); break;
+    case WM_MBUTTONDOWN: g_gameMouseDown.fetch_or(4u); break;
+    case WM_MBUTTONUP: g_gameMouseDown.fetch_and(~4u); break;
+    case WM_XBUTTONDOWN: g_gameMouseDown.fetch_or(HIWORD(w) == XBUTTON1 ? 8u : 16u); break;
+    case WM_XBUTTONUP: g_gameMouseDown.fetch_and(HIWORD(w) == XBUTTON1 ? ~8u : ~16u); break;
+    default: break;
+    }
     if (m == WM_ACTIVATEAPP) {
         if (w) {
             g_focusRelock = true;  // Windows drops the foreground lock on Alt or a click: lock again as soon as the game is back
@@ -2248,6 +2292,197 @@ static void DescribeWindow(HWND w, char* out, size_t n) {
     WideCharToMultiByte(CP_UTF8, 0, cls, -1, c8, sizeof(c8), nullptr, nullptr);
     snprintf(out, n, "%s (pid %lu), window class %s", exe, pid, c8);
 }
+// 1.3.3: release keys the game still holds after a focus loss it never saw (see g_gameDown). Lab command keyrelease 0/1 (default 1).
+static std::atomic<bool> g_keyRelease{true};
+static std::atomic<uint64_t> g_keysReleased{0};
+static ULONGLONG g_releaseAt = 0, g_release2At = 0, g_closeStartAt = 0;  // pad thread only
+static void KeyName(UINT vk, char* out, size_t n) {
+    if (vk == VK_LWIN || vk == VK_RWIN) {
+        snprintf(out, n, "%s Windows", vk == VK_LWIN ? "Left" : "Right");
+        return;
+    }
+    const UINT scan = g_gameScan[vk].load();
+    LONG lp = static_cast<LONG>((scan & 0xff) << 16) | ((scan & 0x100) ? (1 << 24) : 0);
+    if (!scan) lp = static_cast<LONG>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16);
+    wchar_t w[32] = {};
+    if (GetKeyNameTextW(lp, w, 32) > 0) {
+        WideCharToMultiByte(CP_UTF8, 0, w, -1, out, static_cast<int>(n), nullptr, nullptr);
+    } else {
+        snprintf(out, n, "vk %02x", vk);
+    }
+}
+static std::string HeldList() {
+    std::string s;
+    char k[40];
+    for (UINT vk = 1; vk < 255; ++vk) {
+        if (!((g_gameDown[vk / 64].load() >> (vk % 64)) & 1)) continue;
+        KeyName(vk, k, sizeof(k));
+        s += s.empty() ? "" : ", ";
+        s += k;
+    }
+    static const char* const mb[5] = {"left mouse", "right mouse", "middle mouse", "mouse 4", "mouse 5"};
+    for (int i = 0; i < 5; ++i) {
+        if (g_gameMouseDown.load() & (1u << i)) {
+            s += s.empty() ? "" : ", ";
+            s += mb[i];
+        }
+    }
+    return s.empty() ? "none" : s;
+}
+static void ReleaseStuckKeys(const char* why) {
+    INPUT in[80] = {};
+    int n = 0;
+    std::string names, skipped;
+    char k[40];
+    for (UINT vk = 1; vk < 255 && n < 70; ++vk) {
+        if (!((g_gameDown[vk / 64].load() >> (vk % 64)) & 1)) continue;
+        if (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) continue;  // still really held: leave it
+        KeyName(vk, k, sizeof(k));
+        // A lone Windows key release opens the Start menu, a lone Alt release opens the window menu: forget those, never send them.
+        if (vk == VK_LWIN || vk == VK_RWIN || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) {
+            SetGameDown(vk, false, 0);
+            skipped += skipped.empty() ? "" : ", ";
+            skipped += k;
+            continue;
+        }
+        UINT scan = g_gameScan[vk].load();
+        if (!scan) scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+        INPUT& i = in[n++];
+        i.type = INPUT_KEYBOARD;
+        i.ki.wVk = static_cast<WORD>(vk);
+        i.ki.wScan = static_cast<WORD>(scan & 0xff);
+        i.ki.dwFlags = KEYEVENTF_KEYUP | KEYEVENTF_SCANCODE | ((scan & 0xff00) ? KEYEVENTF_EXTENDEDKEY : 0);
+        SetGameDown(vk, false, 0);
+        names += names.empty() ? "" : ", ";
+        names += k;
+    }
+    static const int mvk[5] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+    static const DWORD mup[5] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XUP, MOUSEEVENTF_XUP};
+    static const char* const mb[5] = {"left mouse", "right mouse", "middle mouse", "mouse 4", "mouse 5"};
+    const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    for (int b = 0; b < 5; ++b) {
+        if (!(g_gameMouseDown.load() & (1u << b))) continue;
+        int phys = mvk[b];
+        if (swapped && b < 2) phys = b == 0 ? VK_RBUTTON : VK_LBUTTON;  // GetAsyncKeyState reads physical buttons
+        if (GetAsyncKeyState(phys) & 0x8000) continue;
+        INPUT& i = in[n++];
+        i.type = INPUT_MOUSE;
+        i.mi.dwFlags = mup[b];
+        i.mi.mouseData = b == 3 ? XBUTTON1 : b == 4 ? XBUTTON2 : 0;
+        g_gameMouseDown.fetch_and(~(1u << b));
+        names += names.empty() ? "" : ", ";
+        names += mb[b];
+    }
+    if (n == 0 && skipped.empty()) return;
+    const UINT sent = n ? SendInput(static_cast<UINT>(n), in, sizeof(INPUT)) : 0;
+    g_keysReleased += static_cast<uint64_t>(n);
+    Log("KEYS released %d stuck key%s %s: %s%s%s%s", n, n == 1 ? "" : "s", why, names.empty() ? "none" : names.c_str(),
+        skipped.empty() ? "" : "; forgotten without sending: ", skipped.c_str(), sent == static_cast<UINT>(n) ? "" : " (SendInput refused some)");
+}
+
+// 1.3.3: Block Windows key (Options, BlockWinKey in the ini, Off by default). While on, VR on and the game really in front, a
+// low-level keyboard hook swallows the Windows keys and Ctrl+Esc, so the Start menu cannot open over the game (Microsoft,
+// "Disabling Shortcut Keys in Games"). The hook is only installed while the setting is on. Alt+Tab is left alone.
+static std::atomic<bool> g_blockWinKey{false};
+static std::atomic<bool> g_realFront{true};
+static std::atomic<uint64_t> g_winBlocked{0}, g_winHookCalls{0}, g_winHookWin{0}, g_winLoops{0}, g_winMsgs{0};
+static std::atomic<DWORD> g_winThreadId{0};
+static HHOOK g_winHook = nullptr;
+static LRESULT CALLBACK BlockWinProc(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION) {
+        const KBDLLHOOKSTRUCT* k = reinterpret_cast<KBDLLHOOKSTRUCT*>(l);
+        ++g_winHookCalls;
+        if (k->vkCode == VK_LWIN || k->vkCode == VK_RWIN) ++g_winHookWin;
+        const bool down = w == WM_KEYDOWN || w == WM_SYSKEYDOWN;
+        static bool winDown[2] = {false, false}, escDown = false;  // swallowed downs, so their releases are swallowed too
+        static bool ctrl[2] = {false, false};  // Ctrl as this hook saw it (the async key state lags inside a low-level hook)
+        if (k->vkCode == VK_LCONTROL || k->vkCode == VK_RCONTROL || k->vkCode == VK_CONTROL) ctrl[k->vkCode == VK_RCONTROL] = down;
+        const bool active = g_blockWinKey.load() && g_xrSession.load() && g_realFront.load();
+        if (k->vkCode == VK_LWIN || k->vkCode == VK_RWIN) {
+            bool& d = winDown[k->vkCode == VK_RWIN];
+            if (down && active) {
+                if (!d) ++g_winBlocked;
+                d = true;
+                return 1;
+            }
+            if (!down && d) {
+                d = false;
+                return 1;
+            }
+        } else if (k->vkCode == VK_ESCAPE) {
+            if (down && active && (ctrl[0] || ctrl[1])) {
+                if (!escDown) ++g_winBlocked;
+                escDown = true;
+                return 1;
+            }
+            if (!down && escDown) {
+                escDown = false;
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+static DWORD WINAPI WinKeyThread(void*) {
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCWSTR>(&BlockWinProc), &self);
+    uint64_t lastLogged = 0;
+    g_winThreadId = GetCurrentThreadId();
+    // Windows skips a low-level hook that does not answer in time, and the game keeps every core busy: at normal priority this
+    // thread missed key events on RigB (build 136 test), so it runs at time-critical priority. It only wakes for keys and a 100 ms timer.
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    SetTimer(nullptr, 0, 100, nullptr);
+    for (;;) {
+        const bool want = g_blockWinKey.load();
+        if (want && !g_winHook) {
+            g_winHook = SetWindowsHookExW(WH_KEYBOARD_LL, BlockWinProc, self, 0);
+            if (g_winHook) {
+                Log("WINKEY block on: the Windows key and Ctrl+Esc do nothing while VR runs with the game in front");
+            } else {
+                Log("WINKEY block could not start, error %lu", GetLastError());
+                g_blockWinKey = false;
+            }
+        } else if (!want && g_winHook) {
+            UnhookWindowsHookEx(g_winHook);
+            g_winHook = nullptr;
+            Log("WINKEY block off (%llu presses blocked)", static_cast<unsigned long long>(g_winBlocked.load()));
+        }
+        const uint64_t b = g_winBlocked.load();
+        if (b != lastLogged && b <= 20) Log("WINKEY blocked a press (%llu so far)", static_cast<unsigned long long>(b));
+        lastLogged = b;
+        // A low-level hook runs on this thread's message loop: keep it pumping. A thread timer wakes it every 100 ms.
+        ++g_winLoops;
+        MSG m;
+        if (GetMessageW(&m, nullptr, 0, 0) <= 0) return 0;
+        ++g_winMsgs;
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+}
+
+// Second line of defence for Block Windows key: on RigB the low-level hook in the game's process saw no keys at all while the game
+// was in front, unless another program's hook was newer in the chain (build 136, simulated keys; real keyboards not verified). So
+// when the Start menu or Windows search takes the front from the game while the setting is on, close it at once with Esc; the
+// front then goes back to the game and the stuck-key release runs.
+static std::atomic<uint64_t> g_startClosed{0};
+static bool IsStartMenu(HWND w) {
+    if (!w) return false;
+    wchar_t cls[64] = {};
+    GetClassNameW(w, cls, 64);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    wchar_t exe[MAX_PATH] = {};
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        DWORD len = MAX_PATH;
+        QueryFullProcessImageNameW(p, 0, exe, &len);
+        CloseHandle(p);
+    }
+    const wchar_t* b = wcsrchr(exe, L'\\');
+    b = b ? b + 1 : exe;
+    return _wcsicmp(b, L"StartMenuExperienceHost.exe") == 0 || _wcsicmp(b, L"SearchHost.exe") == 0 || _wcsicmp(b, L"SearchApp.exe") == 0 ||
+           (_wcsicmp(b, L"explorer.exe") == 0 && wcscmp(cls, L"XamlExplorerHostIslandWindow") == 0);
+}
+
 static bool g_focusFront = true;  // pad thread only: the game's process really owns the foreground window
 // Runs every 16 ms on the pad thread, VR or not.
 static void FocusTick() {
@@ -2272,6 +2507,9 @@ static void FocusTick() {
         const bool wasFront = g_focusFront;
         lastF = f;
         g_focusFront = front;
+        g_realFront = front;
+        if (front && !wasFront && !first) g_releaseAt = now + 150;  // give the game the front first, so the releases reach it
+        if (!front && g_blockWinKey.load() && g_xrSession.load() && !(GetAsyncKeyState(VK_MENU) & 0x8000) && IsStartMenu(f)) g_closeStartAt = now + 60;  // Alt held: the Alt+Tab switcher, leave it
         // Changes between the game's own windows are not logged; at most 400 lines a session.
         if ((first || !front || !wasFront) && lines < 400) {
             ++lines;
@@ -2281,6 +2519,30 @@ static void FocusTick() {
                                : front ? "back to the game" : wasFront ? "LEFT the game" : "moved, game still not in front";
             Log("FOCUS %s: foreground is %s; focus losses hidden from the game so far %llu", what, d, static_cast<unsigned long long>(g_focusDropped.load()));
         }
+    }
+    if (g_closeStartAt && now >= g_closeStartAt) {
+        g_closeStartAt = 0;
+        if (!front && !(GetAsyncKeyState(VK_MENU) & 0x8000) && IsStartMenu(f)) {
+            INPUT e[2] = {};
+            e[0].type = e[1].type = INPUT_KEYBOARD;
+            e[0].ki.wVk = e[1].ki.wVk = VK_ESCAPE;
+            e[0].ki.wScan = e[1].ki.wScan = 0x01;
+            e[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(2, e, sizeof(INPUT));
+            ++g_startClosed;
+            Log("WINKEY closed the Start menu (Block Windows key is on), %llu so far", static_cast<unsigned long long>(g_startClosed.load()));
+        }
+    }
+    if (g_releaseAt && now >= g_releaseAt) {
+        g_releaseAt = 0;
+        if (front) {
+            if (g_keyRelease.load() && g_keepFocus.load()) ReleaseStuckKeys("after focus came back");
+            g_release2At = now + 400;
+        }
+    }
+    if (g_release2At && now >= g_release2At) {
+        g_release2At = 0;
+        if (front && g_keyRelease.load() && g_keepFocus.load()) ReleaseStuckKeys("after focus came back, second check");
     }
     const bool vr = g_xrSession.load();
     // Lock focus: only the foreground process may lock, so lock while really in front; Windows drops the lock on Alt or a click.
@@ -2345,6 +2607,8 @@ static void LogFocusStats() {
         static_cast<unsigned long long>(g_gameKeysMsg.load()), g_lockFocus.load() ? "On" : "Off", static_cast<unsigned long long>(g_lockCalls.load()),
         static_cast<unsigned long long>(g_lockHeld.load()), static_cast<unsigned long long>(g_lockFails.load()), static_cast<unsigned long long>(g_unlockCalls.load()), g_lockMouse.load() ? "On" : "Off",
         static_cast<unsigned long long>(g_clipCalls.load()), static_cast<unsigned long long>(g_clipFails.load()), static_cast<unsigned long long>(g_unclipCalls.load()));
+    Log("FOCUS keys: stuck keys released %llu; Block Windows key %s (presses blocked %llu); the game holds now: %s", static_cast<unsigned long long>(g_keysReleased.load()),
+        g_blockWinKey.load() ? "On" : "Off", static_cast<unsigned long long>(g_winBlocked.load()), HeldList().c_str());
 }
 
 static uint8_t* UiTexture(int i, int* w, int* h);
@@ -2560,7 +2824,7 @@ static const int kMenuW = 1024, kMenuH = 800;
 enum MenuItem {
     kItemRecenter, kItemWorldScale, kItemPitch, kItemHudDistance, kItemSkipLauncher,
     kItemFrameGen, kItemFgType, kItemFgQuality, kItemFgDetail, kItemStereo, kItemResolution, kItemOptimizeGame,
-    kItemVendor, kItemAimDot, kItemCutscenes, kItemPicture, kItemMenuSound, kItemHeat, kItemLockFocus, kItemLockMouse,
+    kItemVendor, kItemAimDot, kItemCutscenes, kItemPicture, kItemMenuSound, kItemHeat, kItemLockFocus, kItemLockMouse, kItemBlockWin,
     kItemSnapshot, kItemFgPacing, kItemFrameHandoff,
 };
 struct MenuTab {
@@ -2570,7 +2834,7 @@ struct MenuTab {
 static const MenuTab kTabs[] = {
     {L"GENERAL", {kItemRecenter, kItemWorldScale, kItemPitch, kItemHudDistance, kItemSkipLauncher}},
     {L"PERFORMANCE", {kItemStereo, kItemResolution, kItemFrameGen, kItemFgType, kItemFgQuality, kItemFgDetail, kItemOptimizeGame}},
-    {L"OPTIONS", {kItemVendor, kItemAimDot, kItemCutscenes, kItemHeat, kItemPicture, kItemMenuSound, kItemLockFocus, kItemLockMouse}},
+    {L"OPTIONS", {kItemVendor, kItemAimDot, kItemCutscenes, kItemHeat, kItemPicture, kItemMenuSound, kItemLockFocus, kItemLockMouse, kItemBlockWin}},
     {L"DEVELOPER", {kItemSnapshot, kItemFgPacing, kItemFrameHandoff}},
 };
 static const int kTabCount = static_cast<int>(sizeof(kTabs) / sizeof(kTabs[0]));
@@ -2782,6 +3046,11 @@ static void MenuItemText(MenuItem item, wchar_t (&name)[64], wchar_t (&value)[64
         wcscpy_s(value, g_lockMouse.load() ? L"On" : L"Off");
         *tip = L"For keyboard and mouse. Keeps the mouse pointer inside the game window while you play, so a click cannot land on another window and take your keys away. Let go while this menu is open and when you Alt+Tab away.";
         break;
+    case kItemBlockWin:
+        wcscpy_s(name, L"Block Windows key");
+        wcscpy_s(value, g_blockWinKey.load() ? L"On" : L"Off");
+        *tip = L"For keyboard and mouse. Stops the Windows key and Ctrl+Esc from opening the Start menu while you play in VR. The Start menu takes your keys away from the game. Alt+Tab still works.";
+        break;
     case kItemMenuSound: {
         static const wchar_t* const levels[4] = {L"Off", L"Low", L"Medium", L"High"};
         wcscpy_s(name, L"Menu sound");
@@ -2864,7 +3133,7 @@ static void MenuDraw() {
     fill(0, tabBottom, kMenuW, tabBottom + 3, cyan);
     // Rows.
     const MenuTab& tab = kTabs[g_menuTab];
-    const int rowTop = 116, rowH = 50;  // room for eight rows (Options has eight since 1.3.2 build 135)
+    const int rowTop = 116, rowH = 46;  // room for nine rows (Options has nine since 1.3.3 build 136)
     SelectObject(dc, rowFont);
     const wchar_t* tip = L"";
     for (size_t i = 0; i < tab.items.size(); ++i) {
@@ -2892,7 +3161,7 @@ static void MenuDraw() {
         }
     }
     // The chosen row's explanation, in a box under the rows.
-    const int tipTop = rowTop + 8 * rowH + 8, tipBottom = kMenuH - 70;
+    const int tipTop = rowTop + 9 * rowH + 8, tipBottom = kMenuH - 70;
     fill(28, tipTop, kMenuW - 28, tipBottom, RGB(10, 30, 78));
     fill(28, tipTop, 34, tipBottom, gold);
     SelectObject(dc, tipFont);
@@ -3072,6 +3341,11 @@ static void MenuChange(int dir) {
         g_lockMouse = !g_lockMouse.load();
         SaveSetting(L"LockMouse", g_lockMouse.load() ? 1 : 0);
         Log("MOUSE Lock mouse %s (menu)", g_lockMouse.load() ? "On" : "Off");
+        break;
+    case kItemBlockWin:
+        g_blockWinKey = !g_blockWinKey.load();
+        SaveSetting(L"BlockWinKey", g_blockWinKey.load() ? 1 : 0);
+        Log("WINKEY Block Windows key %s (menu)", g_blockWinKey.load() ? "On" : "Off");
         break;
     case kItemMenuSound:
         g_menuSound = (g_menuSound.load() + (step < 0 ? 3 : 1)) % 4;
@@ -4151,6 +4425,19 @@ static bool RunFocusCommand(const std::string& c) {
     } else if (sscanf(c.c_str(), "lockmouse %u", &v) == 1) {
         g_lockMouse = v != 0;
         Log("MOUSE Lock mouse %s (command)", g_lockMouse.load() ? "On" : "Off");
+    } else if (sscanf(c.c_str(), "blockwinkey %u", &v) == 1) {
+        g_blockWinKey = v != 0;
+        Log("WINKEY Block Windows key %s (command)", g_blockWinKey.load() ? "On" : "Off");
+    } else if (sscanf(c.c_str(), "keyrelease %u", &v) == 1) {
+        g_keyRelease = v != 0;
+        Log("KEYS release after focus loss %s (command)", g_keyRelease.load() ? "On" : "Off");
+    } else if (c == "winkeystats") {
+        Log("WINKEY stats: setting %s, hook %s, VR %s, game in front %s, keys seen %llu, Windows key events seen %llu, blocked %llu; thread %lu, loops %llu, messages %llu", g_blockWinKey.load() ? "On" : "Off",
+            g_winHook ? "in" : "out", g_xrSession.load() ? "on" : "off", g_realFront.load() ? "yes" : "no", static_cast<unsigned long long>(g_winHookCalls.load()),
+            static_cast<unsigned long long>(g_winHookWin.load()), static_cast<unsigned long long>(g_winBlocked.load()), g_winThreadId.load(),
+            static_cast<unsigned long long>(g_winLoops.load()), static_cast<unsigned long long>(g_winMsgs.load()));
+    } else if (c == "keysheld") {
+        Log("KEYS the game holds now: %s", HeldList().c_str());
     } else if (c == "focusstats") {
         LogFocusStats();
     } else {
@@ -4586,7 +4873,9 @@ static DWORD WINAPI ProbeThread(void*) {
     Log("HEAT distortion effect %s at start", g_heatEffect.load() ? "on" : "off");
     g_lockFocus = GetPrivateProfileIntW(L"VR", L"LockFocus", 0, ini.c_str()) != 0;
     g_lockMouse = GetPrivateProfileIntW(L"VR", L"LockMouse", 0, ini.c_str()) != 0;
-    Log("FOCUS Lock focus %s, Lock mouse %s at start", g_lockFocus.load() ? "On" : "Off", g_lockMouse.load() ? "On" : "Off");
+    g_blockWinKey = GetPrivateProfileIntW(L"VR", L"BlockWinKey", 0, ini.c_str()) != 0;
+    Log("FOCUS Lock focus %s, Lock mouse %s, Block Windows key %s at start", g_lockFocus.load() ? "On" : "Off", g_lockMouse.load() ? "On" : "Off", g_blockWinKey.load() ? "On" : "Off");
+    if (HANDLE t = CreateThread(nullptr, 0, WinKeyThread, nullptr, 0, nullptr)) CloseHandle(t);
     XrPictureSet(static_cast<int>(GetPrivateProfileIntW(L"VR", L"Picture", 0, ini.c_str())));
     g_labProbes = GetPrivateProfileIntW(L"VR", L"LabProbes", 0, ini.c_str()) != 0;
     XrSetStatsEvery(g_labProbes.load() ? 5000u : 30000u);
