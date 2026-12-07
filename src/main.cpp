@@ -32,8 +32,8 @@
 #include <string>
 #include <vector>
 
-#define BUILD_NUMBER 132
-#define MOD_VERSION "1.3.1"
+#define BUILD_NUMBER 135
+#define MOD_VERSION "1.3.2"
 #define MOD_WIDEN2(x) L##x
 #define MOD_WIDEN(x) MOD_WIDEN2(x)
 #define MOD_VERSION_W MOD_WIDEN(MOD_VERSION)  // one version number: the menu label had stayed at 1.2.4 through 1.3
@@ -1777,6 +1777,31 @@ static void __fastcall HookReticleFlush(uint8_t* self) {
     g_origReticleFlush(self);
 }
 
+// The game's own graphics settings the mod sets for VR (1.3.2, build 134): on a new install and from the Performance page's
+// button. Each has its registry name (read once at start, saved at exit) and its place in the live settings block, both from
+// the game's settings table at 0x16da900 (static, v3.630.1.0, RE_NOTES "Optimize sets every game setting"). Kind 1 is a byte,
+// 4 a 32-bit number, 0 a float the registry keeps in thousandths (film grain and motion blur: 1 there is 0.001 in the block).
+// Must be off in VR: ray tracing (its denoiser history is shared, so the eye drawn second flickers, player report 2026-12-03),
+// the game's frame generation, and the screen-space effects. Demanding ones low, the rest about Medium (Steve, 2026-12-03).
+static const wchar_t kGameGraphicsKey[] = L"Software\\Insomniac Games\\Ratchet & Clank - Rift Apart\\Graphics";
+// live 0: changed only at the next start. Switching ray tracing and frame generation off in the running game removed the D3D12
+// device 2 s later in 3D (RigB, build 134, page fault at 0); textures, filtering and shadows rebuild resources too, so the same.
+struct VrGameSetting { const wchar_t* name; DWORD value; size_t offset; int kind; bool live; };
+static const VrGameSetting kVrGameSettings[] = {
+    {L"RTReflections", 0, 0xa8, 4, false}, {L"RTShadows", 0, 0xb4, 4, false}, {L"RTAmbientOcclusion", 0, 0xb8, 4, false},
+    {L"FrameGen", 0, 0x144, 4, false}, {L"DLSSG", 0, 0x140, 1, false},
+    {L"AmbientOcclusionQuality", 0, 0x5c, 4, true}, {L"ScreenSpaceReflections", 0, 0x84, 4, true}, {L"DOFQuality", 0, 0x58, 4, true},
+    {L"FilmGrainStrength", 1, 0x64, 0, true}, {L"MotionBlurScale", 1, 0x60, 0, true},
+    {L"Bloom", 0, 0x6c, 1, true}, {L"Vignette", 0, 0x6d, 1, true}, {L"ChromaticAberration", 0, 0x6e, 1, true},
+    {L"LensFlares", 0, 0x81, 1, true}, {L"ScreenEffects", 0, 0x82, 1, true}, {L"ScreenShake", 0, 0x148, 1, true},
+    {L"TextureQuality", 1, 0x4c, 4, false},    // Medium
+    {L"TextureFiltering", 2, 0x50, 4, false},  // Anisotropic 4x
+    {L"ShadowQuality", 1, 0x54, 4, false},     // Low
+    {L"LevelOfDetail", 1, 0x70, 4, true},     // Low
+    {L"VehicleDetail", 0, 0x74, 4, true},     // traffic, Low
+    {L"HairQuality", 1, 0x7c, 4, true},       // Low
+    {L"ParticleLighting", 0, 0x9c, 4, true},  // Low
+};
 // The game's live graphics settings (static, v3.630.1.0; RE_NOTES "1.13"). The platform object is at *[0x684bda0]; its vtable slot
 // 0x130/8 returns the current settings block (0x150 bytes) and the slot holding 0x1683a50 takes a new block, as the game's own
 // menu does when it commits: it validates, stores, saves and tells the game. Run on the game thread, from the camera hook.
@@ -1786,6 +1811,7 @@ static const uint8_t kPlatformSetBytes[] = {0x48, 0x89, 0x5c, 0x24, 0x08, 0x48, 
 static std::atomic<int> g_gsWanted{0};  // 1 log the block, 2 apply the VR values now
 static std::atomic<bool> g_gsLiveOk{false};
 static std::atomic<ULONGLONG> g_gsAppliedAt{0};
+static std::atomic<bool> g_gsRestart{false};  // some settings wait for the next start
 static void GameSettingsLive(int what) {
     void** holder = *reinterpret_cast<void***>(g_base + kPlatformHolder);
     void** plat = holder ? static_cast<void**>(*holder) : nullptr;
@@ -1805,6 +1831,8 @@ static void GameSettingsLive(int what) {
     const auto show = [&](const char* when, const uint8_t* b) {
         Log("GSLIVE %s: dof %d ao %d blur %.4f grain %.4f bloom %u vignette %u chromatic %u lod %d traffic %d hair %d ssr %d particle %d", when, i32(b, 0x58), i32(b, 0x5c), f32(b, 0x60), f32(b, 0x64),
             b[0x6c], b[0x6d], b[0x6e], i32(b, 0x70), i32(b, 0x74), i32(b, 0x7c), i32(b, 0x84), i32(b, 0x9c));
+        Log("GSLIVE %s: rt reflections %d shadows %d ao %d | frame gen %d dlssg %u | textures %d filtering %d shadows %d | lens flares %u screen effects %u shake %u", when, i32(b, 0xa8), i32(b, 0xb4), i32(b, 0xb8),
+            i32(b, 0x144), b[0x140], i32(b, 0x4c), i32(b, 0x50), i32(b, 0x54), b[0x81], b[0x82], b[0x148]);
     };
     Log("GSLIVE platform %p set slot %d", plat, setSlot);
     show("now", cur);
@@ -1815,14 +1843,28 @@ static void GameSettingsLive(int what) {
     }
     alignas(16) uint8_t block[0x150];
     memcpy(block, cur, sizeof(block));
-    for (size_t o : {size_t(0x58), size_t(0x5c), size_t(0x70), size_t(0x74), size_t(0x7c), size_t(0x84), size_t(0x9c)}) *reinterpret_cast<int*>(block + o) = 0;
-    *reinterpret_cast<float*>(block + 0x60) = 0.001f;
-    *reinterpret_cast<float*>(block + 0x64) = 0.001f;
-    block[0x6c] = block[0x6d] = block[0x6e] = 0;
+    int later = 0;
+    for (const VrGameSetting& g : kVrGameSettings) {
+        const bool same = g.kind == 1 ? block[g.offset] == g.value : g.kind == 4 ? *reinterpret_cast<const int*>(block + g.offset) == static_cast<int>(g.value) : true;
+        if (!g.live) {
+            if (!same) {
+                Log("GSLIVE %ls left for the next start", g.name);
+                ++later;
+            }
+            continue;
+        }
+        if (g.kind == 1) block[g.offset] = static_cast<uint8_t>(g.value);
+        else if (g.kind == 4) *reinterpret_cast<int*>(block + g.offset) = static_cast<int>(g.value);
+        else *reinterpret_cast<float*>(block + g.offset) = g.value / 1000.0f;
+    }
     reinterpret_cast<SetFn>(vt[setSlot])(plat, block);
     show("after", reinterpret_cast<GetFn>(vt[kPlatformGetSlot])(plat));
     g_gsAppliedAt = GetTickCount64();
-    Log("GSLIVE applied");
+    // The rest is written to the registry before the game reads it at the next start (ApplyVrGameSettings), as the game saves
+    // its own values over the registry when it exits.
+    if (later) WritePrivateProfileStringW(L"VR", L"OptimizeGameSettings", L"1", (g_dir + L"RiftApartVR.ini").c_str());
+    g_gsRestart = later > 0;
+    Log("GSLIVE applied, %d left for the next start", later);
 }
 
 static void __fastcall HookCameraSubmit(uint8_t* view, const uint8_t* desc) {
@@ -2054,6 +2096,8 @@ static bool KeysBlocked() { return g_menuOpen.load() || g_keysSwallow.load(); }
 using GetRawInputDataFn = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
 static GetRawInputDataFn g_origRawData;
 static std::atomic<uint32_t> g_keysBlocked{0};
+// Keyboard events the game itself received (raw input and key messages), logged with the focus stats (1.3.2 build 135, focus tests).
+static std::atomic<uint64_t> g_gameKeysRaw{0}, g_gameKeysMsg{0};
 // 1.3.1: a key whose press the game never saw also loses its release. The game pauses on Esc's release, so closing the menu with Esc
 // paused the game (RigB 2026-11-14). Keys held before the menu opened keep their release, so none sticks.
 // Raw input and window messages are marked apart, so each path clears its own mark at the release.
@@ -2083,6 +2127,8 @@ static UINT WINAPI HookRawData(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, U
                 ri->data.keyboard.MakeCode = 0;
                 ri->data.keyboard.VKey = 0xFF;
                 ++g_keysBlocked;
+            } else {
+                ++g_gameKeysRaw;
             }
         }
     }
@@ -2094,6 +2140,16 @@ static std::atomic<HWND> g_gameWindow{nullptr};
 static std::atomic<bool> g_keepFocus{false};
 static WNDPROC g_origWndProc;
 static std::atomic<uint64_t> g_focusDropped{0};
+// 1.3.2 build 135: Lock focus and Lock mouse (Options tab, LockFocus and LockMouse in the ini, both Off by default).
+// From a keyboard and mouse player (1.3.1): after 5 to 10 minutes keys went dead and the character kept running. The focus fix
+// here makes the game believe it is always in front, and the game runs in a window, so a click on another window (or a pop-up)
+// took Windows focus without the game noticing: keys went to the other window and held keys never released in the game.
+// Lock focus keeps other programs from taking the foreground (LockSetForegroundWindow); Lock mouse keeps the pointer inside the
+// game window (ClipCursor) while the game is really in front. Both act only while VR is on; Alt+Tab and the Windows key still work.
+static std::atomic<bool> g_lockFocus{false}, g_lockMouse{false};
+static std::atomic<bool> g_focusRelock{false}, g_clipDirty{false}, g_clipOn{false}, g_clipReleasedByWindow{false};
+static std::atomic<uint64_t> g_lockCalls{0}, g_lockFails{0}, g_lockHeld{0}, g_unlockCalls{0}, g_clipCalls{0}, g_clipFails{0}, g_unclipCalls{0};
+static RECT g_clipBefore{};  // the clip in place before Lock mouse first clipped (the game clips to its window in play), put back when the setting goes Off
 using GetWindowFn = HWND(WINAPI*)();
 static GetWindowFn g_origGetForeground, g_origGetActive, g_origGetFocus;
 static HWND WINAPI HookGetForeground() {
@@ -2114,6 +2170,18 @@ static LRESULT CALLBACK FocusWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if ((m == WM_KEYUP || m == WM_SYSKEYUP) && TakeDownBlocked(g_downBlocked, static_cast<UINT>(w))) return 0;
+    if (m == WM_KEYDOWN || m == WM_KEYUP || m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) ++g_gameKeysMsg;
+    if (m == WM_ACTIVATEAPP) {
+        if (w) {
+            g_focusRelock = true;  // Windows drops the foreground lock on Alt or a click: lock again as soon as the game is back
+            g_clipDirty = true;
+        } else if (g_clipOn.exchange(false)) {
+            ClipCursor(nullptr);  // let the pointer go at once when the game leaves the front (Alt+Tab, Windows key)
+            ++g_unclipCalls;
+            g_clipReleasedByWindow = true;
+        }
+    }
+    if (m == WM_MOVE || m == WM_SIZE || m == WM_WINDOWPOSCHANGED) g_clipDirty = true;
     if (g_keepFocus) {
         const bool losing = (m == WM_ACTIVATEAPP && w == FALSE) || (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) || m == WM_KILLFOCUS || (m == WM_NCACTIVATE && w == FALSE);
         if (losing) {
@@ -2151,6 +2219,132 @@ static void InstallFocusFix() {
     g_origWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&FocusWndProc)));
     g_keepFocus = true;
     Log("FOCUS fix on, window %p", g);
+}
+
+// Always on, read only (1.3.2 build 135): whenever the real foreground window leaves the game (and when it comes back) log which
+// program and window took it. Uses the original GetForegroundWindow, not the hooked one the game sees.
+static HWND RealForeground() { return g_origGetForeground ? g_origGetForeground() : GetForegroundWindow(); }
+static void DescribeWindow(HWND w, char* out, size_t n) {
+    if (!w) {
+        snprintf(out, n, "no window (desktop switch or lock screen)");
+        return;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    char exe[MAX_PATH] = "unknown";
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t path[MAX_PATH] = {};
+        DWORD len = MAX_PATH;
+        if (QueryFullProcessImageNameW(p, 0, path, &len)) {
+            const wchar_t* b = wcsrchr(path, L'\\');
+            WideCharToMultiByte(CP_UTF8, 0, b ? b + 1 : path, -1, exe, sizeof(exe), nullptr, nullptr);
+        }
+        CloseHandle(p);
+    }
+    // Program and window class only: window titles can hold document names or typed text, and players post their logs.
+    wchar_t cls[64] = {};
+    GetClassNameW(w, cls, 64);
+    char c8[128] = {};
+    WideCharToMultiByte(CP_UTF8, 0, cls, -1, c8, sizeof(c8), nullptr, nullptr);
+    snprintf(out, n, "%s (pid %lu), window class %s", exe, pid, c8);
+}
+static bool g_focusFront = true;  // pad thread only: the game's process really owns the foreground window
+// Runs every 16 ms on the pad thread, VR or not.
+static void FocusTick() {
+    const ULONGLONG now = GetTickCount64();
+    HWND g = g_gameWindow;
+    if (!g) {
+        static ULONGLONG lastFind = 0;
+        if (now - lastFind < 1000) return;
+        lastFind = now;
+        EnumWindows(FindGameWindow, 0);
+        g = g_gameWindow;
+        if (!g) return;
+    }
+    const HWND f = RealForeground();
+    DWORD pid = 0;
+    if (f) GetWindowThreadProcessId(f, &pid);
+    const bool front = pid == GetCurrentProcessId();
+    static HWND lastF = reinterpret_cast<HWND>(-1);
+    static int lines = 0;
+    if (f != lastF) {
+        const bool first = lastF == reinterpret_cast<HWND>(-1);
+        const bool wasFront = g_focusFront;
+        lastF = f;
+        g_focusFront = front;
+        // Changes between the game's own windows are not logged; at most 400 lines a session.
+        if ((first || !front || !wasFront) && lines < 400) {
+            ++lines;
+            char d[400];
+            DescribeWindow(f, d, sizeof(d));
+            const char* what = first ? (front ? "game in front at start" : "game not in front at start")
+                               : front ? "back to the game" : wasFront ? "LEFT the game" : "moved, game still not in front";
+            Log("FOCUS %s: foreground is %s; focus losses hidden from the game so far %llu", what, d, static_cast<unsigned long long>(g_focusDropped.load()));
+        }
+    }
+    const bool vr = g_xrSession.load();
+    // Lock focus: only the foreground process may lock, so lock while really in front; Windows drops the lock on Alt or a click.
+    static bool locked = false;
+    static ULONGLONG lastLock = 0;
+    const bool wantLock = g_lockFocus.load() && vr;
+    if (wantLock && front) {
+        if (!locked || g_focusRelock.exchange(false) || now - lastLock >= 1000) {
+            lastLock = now;
+            ++g_lockCalls;
+            if (LockSetForegroundWindow(LSFW_LOCK)) {
+                if (!locked) Log("FOCUS lock on: other programs cannot take the foreground from the game (Alt+Tab and clicks still can)");
+                locked = true;
+            } else {
+                const DWORD e = GetLastError();
+                if (locked && e == ERROR_ACCESS_DENIED) {
+                    ++g_lockHeld;  // Windows refuses a second lock while the first still holds (RigB, build 135)
+                } else if (g_lockFails.fetch_add(1) < 5) {
+                    Log("FOCUS lock call failed, error %lu", e);
+                }
+            }
+        }
+    } else if (!wantLock && locked) {
+        ++g_unlockCalls;
+        const BOOL ok = LockSetForegroundWindow(LSFW_UNLOCK);
+        locked = false;
+        Log("FOCUS lock off (%s), unlock %s", !g_lockFocus.load() ? "setting Off" : "VR off", ok ? "done" : "not needed, Windows had dropped it");
+    }
+    // Lock mouse: clip the pointer to the game window's client area while the game is really in front and the mod menu is closed.
+    static ULONGLONG lastClip = 0;
+    const bool wantClip = g_lockMouse.load() && vr && front && !g_menuOpen.load();
+    if (g_clipReleasedByWindow.exchange(false)) Log("MOUSE free (the game left the front)");
+    if (wantClip) {
+        if (!g_clipOn.load() || g_clipDirty.exchange(false) || now - lastClip >= 1000) {
+            lastClip = now;
+            RECT r{};
+            if (GetClientRect(g, &r) && r.right > r.left && r.bottom > r.top) {
+                POINT a{r.left, r.top}, b{r.right, r.bottom};
+                ClientToScreen(g, &a);
+                ClientToScreen(g, &b);
+                const RECT s{a.x, a.y, b.x, b.y};
+                ++g_clipCalls;
+                if (!g_clipOn.load()) GetClipCursor(&g_clipBefore);
+                if (ClipCursor(&s)) {
+                    if (!g_clipOn.exchange(true)) Log("MOUSE locked to the game window, screen %ld,%ld to %ld,%ld", s.left, s.top, s.right, s.bottom);
+                } else {
+                    const DWORD e = GetLastError();
+                    if (g_clipFails.fetch_add(1) < 5) Log("MOUSE lock call failed, error %lu", e);
+                }
+            }
+        }
+    } else if (g_clipOn.exchange(false)) {
+        // Setting turned Off while the game is in front: put back the game's own clip; otherwise let the pointer go.
+        ClipCursor(!g_lockMouse.load() && vr && front ? &g_clipBefore : nullptr);
+        ++g_unclipCalls;
+        Log("MOUSE free (%s)", !g_lockMouse.load() ? "setting Off" : !vr ? "VR off" : !front ? "game not in front" : "mod menu open");
+    }
+}
+static void LogFocusStats() {
+    Log("FOCUS stats: game in front %s, focus losses hidden from the game %llu, game key events raw %llu messages %llu; Lock focus %s (lock calls %llu, held already %llu, failed %llu, unlock calls %llu); Lock mouse %s (clip calls %llu, failed %llu, release calls %llu)",
+        g_focusFront ? "yes" : "NO", static_cast<unsigned long long>(g_focusDropped.load()), static_cast<unsigned long long>(g_gameKeysRaw.load()),
+        static_cast<unsigned long long>(g_gameKeysMsg.load()), g_lockFocus.load() ? "On" : "Off", static_cast<unsigned long long>(g_lockCalls.load()),
+        static_cast<unsigned long long>(g_lockHeld.load()), static_cast<unsigned long long>(g_lockFails.load()), static_cast<unsigned long long>(g_unlockCalls.load()), g_lockMouse.load() ? "On" : "Off",
+        static_cast<unsigned long long>(g_clipCalls.load()), static_cast<unsigned long long>(g_clipFails.load()), static_cast<unsigned long long>(g_unclipCalls.load()));
 }
 
 static uint8_t* UiTexture(int i, int* w, int* h);
@@ -2366,7 +2560,7 @@ static const int kMenuW = 1024, kMenuH = 800;
 enum MenuItem {
     kItemRecenter, kItemWorldScale, kItemPitch, kItemHudDistance, kItemSkipLauncher,
     kItemFrameGen, kItemFgType, kItemFgQuality, kItemFgDetail, kItemStereo, kItemResolution, kItemOptimizeGame,
-    kItemVendor, kItemAimDot, kItemCutscenes, kItemPicture, kItemMenuSound, kItemHeat,
+    kItemVendor, kItemAimDot, kItemCutscenes, kItemPicture, kItemMenuSound, kItemHeat, kItemLockFocus, kItemLockMouse,
     kItemSnapshot, kItemFgPacing, kItemFrameHandoff,
 };
 struct MenuTab {
@@ -2376,7 +2570,7 @@ struct MenuTab {
 static const MenuTab kTabs[] = {
     {L"GENERAL", {kItemRecenter, kItemWorldScale, kItemPitch, kItemHudDistance, kItemSkipLauncher}},
     {L"PERFORMANCE", {kItemStereo, kItemResolution, kItemFrameGen, kItemFgType, kItemFgQuality, kItemFgDetail, kItemOptimizeGame}},
-    {L"OPTIONS", {kItemVendor, kItemAimDot, kItemCutscenes, kItemHeat, kItemPicture, kItemMenuSound}},
+    {L"OPTIONS", {kItemVendor, kItemAimDot, kItemCutscenes, kItemHeat, kItemPicture, kItemMenuSound, kItemLockFocus, kItemLockMouse}},
     {L"DEVELOPER", {kItemSnapshot, kItemFgPacing, kItemFrameHandoff}},
 };
 static const int kTabCount = static_cast<int>(sizeof(kTabs) / sizeof(kTabs[0]));
@@ -2535,11 +2729,11 @@ static void MenuItemText(MenuItem item, wchar_t (&name)[64], wchar_t (&value)[64
         wcscpy_s(name, L"Optimize game graphics for frame rate");
         if (g_gsLiveOk.load()) {
             const ULONGLONG at = g_gsAppliedAt.load();
-            wcscpy_s(value, at && GetTickCount64() - at < 4000 ? L"Done" : g_menuDs.load() ? L"Press Cross" : L"Press A");
-            *tip = L"Sets the game's own graphics the way a new install does: ambient occlusion, reflections, film grain, motion blur, vignette, chromatic aberration, bloom, depth of field, level of detail, traffic, hair and particles to their lowest or off. Applies right away.";
+            wcscpy_s(value, g_gsRestart.load() ? L"Restart the game to finish" : at && GetTickCount64() - at < 4000 ? L"Done" : g_menuDs.load() ? L"Press Cross" : L"Press A");
+            *tip = L"Sets the game's own graphics for VR: ray tracing, frame generation, ambient occlusion, reflections, depth of field, bloom, vignette, chromatic aberration, film grain, motion blur, lens flares, screen effects and screen shake off; shadows, detail, traffic, hair and particles low; textures Medium. Most apply right away; ray tracing, frame generation, textures and shadows change when you restart the game.";
         } else {
             wcscpy_s(value, GetPrivateProfileIntW(L"VR", L"OptimizeGameSettings", 0, g_iniPath.c_str()) != 0 ? L"At next launch" : L"Press A");
-            *tip = L"Sets the game's own graphics the way a new install does: ambient occlusion, reflections, film grain, motion blur, vignette, chromatic aberration, bloom, depth of field, level of detail, traffic, hair and particles to their lowest or off. Takes effect when you restart the game. Press A again to cancel.";
+            *tip = L"Sets the game's own graphics for VR: ray tracing, frame generation, ambient occlusion, reflections, depth of field, bloom, vignette, chromatic aberration, film grain, motion blur, lens flares, screen effects and screen shake off; shadows, detail, traffic, hair and particles low; textures Medium. Takes effect when you restart the game. Press A again to cancel.";
         }
         break;
     case kItemVendor:
@@ -2577,6 +2771,16 @@ static void MenuItemText(MenuItem item, wchar_t (&name)[64], wchar_t (&value)[64
         wcscpy_s(name, L"Heat Distortion Effect");
         wcscpy_s(value, g_heatEffect.load() ? L"On" : L"Off");
         *tip = L"The wavy heat shimmer the game puts over hot places such as lava. It bends the world as you look around, which is uncomfortable in VR. Off removes it from your view.";
+        break;
+    case kItemLockFocus:
+        wcscpy_s(name, L"Lock focus");
+        wcscpy_s(value, g_lockFocus.load() ? L"On" : L"Off");
+        *tip = L"For keyboard and mouse. Stops other programs and pop-ups from taking Windows focus away from the game, which can leave your keys going to another window. Alt+Tab and the Windows key still work.";
+        break;
+    case kItemLockMouse:
+        wcscpy_s(name, L"Lock mouse");
+        wcscpy_s(value, g_lockMouse.load() ? L"On" : L"Off");
+        *tip = L"For keyboard and mouse. Keeps the mouse pointer inside the game window while you play, so a click cannot land on another window and take your keys away. Let go while this menu is open and when you Alt+Tab away.";
         break;
     case kItemMenuSound: {
         static const wchar_t* const levels[4] = {L"Off", L"Low", L"Medium", L"High"};
@@ -2660,7 +2864,7 @@ static void MenuDraw() {
     fill(0, tabBottom, kMenuW, tabBottom + 3, cyan);
     // Rows.
     const MenuTab& tab = kTabs[g_menuTab];
-    const int rowTop = 116, rowH = 56;  // room for seven rows
+    const int rowTop = 116, rowH = 50;  // room for eight rows (Options has eight since 1.3.2 build 135)
     SelectObject(dc, rowFont);
     const wchar_t* tip = L"";
     for (size_t i = 0; i < tab.items.size(); ++i) {
@@ -2688,7 +2892,7 @@ static void MenuDraw() {
         }
     }
     // The chosen row's explanation, in a box under the rows.
-    const int tipTop = rowTop + 7 * rowH + 8, tipBottom = kMenuH - 70;
+    const int tipTop = rowTop + 8 * rowH + 8, tipBottom = kMenuH - 70;
     fill(28, tipTop, kMenuW - 28, tipBottom, RGB(10, 30, 78));
     fill(28, tipTop, 34, tipBottom, gold);
     SelectObject(dc, tipFont);
@@ -2858,6 +3062,16 @@ static void MenuChange(int dir) {
         g_heatEffect = g_heatEffect.load() ? 0 : 1;
         SaveSetting(L"HeatDistortion", g_heatEffect.load());
         Log("HEAT distortion effect %s", g_heatEffect.load() ? "on, as the game draws it" : "off");
+        break;
+    case kItemLockFocus:
+        g_lockFocus = !g_lockFocus.load();
+        SaveSetting(L"LockFocus", g_lockFocus.load() ? 1 : 0);
+        Log("FOCUS Lock focus %s (menu)", g_lockFocus.load() ? "On" : "Off");
+        break;
+    case kItemLockMouse:
+        g_lockMouse = !g_lockMouse.load();
+        SaveSetting(L"LockMouse", g_lockMouse.load() ? 1 : 0);
+        Log("MOUSE Lock mouse %s (menu)", g_lockMouse.load() ? "On" : "Off");
         break;
     case kItemMenuSound:
         g_menuSound = (g_menuSound.load() + (step < 0 ? 3 : 1)) % 4;
@@ -3262,6 +3476,7 @@ static DWORD WINAPI PadThread(void*) {
     ULONGLONG lastTry = 0;
     for (;;) {
         Sleep(16);
+        FocusTick();
         PollPad();
         const ULONGLONG now = GetTickCount64();
         {
@@ -3685,13 +3900,6 @@ static void PickFlatWindow() {
 // (OptimizeGameSettings=1 in the ini means "at the next launch"). Written to the real registry before the game reads it,
 // because the game saves its own values over the registry when it exits. Film grain and motion blur stay at 1, the value
 // Steve's lowest settings saved. Names and values: RE_NOTES, "Game settings".
-static const wchar_t kGameGraphicsKey[] = L"Software\\Insomniac Games\\Ratchet & Clank - Rift Apart\\Graphics";
-struct VrGameSetting { const wchar_t* name; DWORD value; };
-static const VrGameSetting kVrGameSettings[] = {
-    {L"AmbientOcclusionQuality", 0}, {L"ScreenSpaceReflections", 0}, {L"FilmGrainStrength", 1}, {L"MotionBlurScale", 1},
-    {L"Vignette", 0}, {L"ChromaticAberration", 0}, {L"Bloom", 0}, {L"DOFQuality", 0},
-    {L"LevelOfDetail", 0}, {L"VehicleDetail", 0}, {L"HairQuality", 0}, {L"ParticleLighting", 0},
-};
 static std::atomic<bool> g_gameSettingsThisRun{false};  // also answered at the read, in case a first run writes its own first
 static void ApplyVrGameSettings(const wchar_t* ini) {
     if (GetPrivateProfileIntW(L"VR", L"OptimizeGameSettings", 1, ini) == 0) return;
@@ -3935,8 +4143,24 @@ static char g_text[64];
 static int g_show;
 
 static float g_fh[7];
+static bool RunFocusCommand(const std::string& c) {
+    unsigned v = 0;
+    if (sscanf(c.c_str(), "lockfocus %u", &v) == 1) {
+        g_lockFocus = v != 0;
+        Log("FOCUS Lock focus %s (command)", g_lockFocus.load() ? "On" : "Off");
+    } else if (sscanf(c.c_str(), "lockmouse %u", &v) == 1) {
+        g_lockMouse = v != 0;
+        Log("MOUSE Lock mouse %s (command)", g_lockMouse.load() ? "On" : "Off");
+    } else if (c == "focusstats") {
+        LogFocusStats();
+    } else {
+        return false;
+    }
+    return true;
+}
 static void RunCommand(const std::string& c) {
     Log("CMD %s", c.c_str());
+    if (RunFocusCommand(c)) return;
     if (c == "probe") LogView();
     else if (c == "manager") LogManager();
     else if (c == "stats") LogStats();
@@ -3951,6 +4175,7 @@ static void RunCommand(const std::string& c) {
     else if (sscanf(c.c_str(), "sharelum %u", &g_w) == 1) g_shareLum = g_w != 0;
     else if (sscanf(c.c_str(), "tonefix %u", &g_w) == 1) g_toneFix = g_w != 0;
     else if (sscanf(c.c_str(), "keepfocus %u", &g_w) == 1) g_keepFocus = g_w != 0;
+
     else if (sscanf(c.c_str(), "level %u", &g_w) == 1) g_levelCamera = static_cast<int>(g_w);
     else if (sscanf(c.c_str(), "lensfix %u", &g_w) == 1) g_lensFix = g_w != 0;
     else if (sscanf(c.c_str(), "eyenoui %u", &g_w) == 1) g_eyeNoUi = g_w != 0;
@@ -4359,6 +4584,9 @@ static DWORD WINAPI ProbeThread(void*) {
     g_aimDot = static_cast<int>(GetPrivateProfileIntW(L"VR", L"AimDot", 1, ini.c_str()));
     g_heatEffect = GetPrivateProfileIntW(L"VR", L"HeatDistortion", 0, ini.c_str()) != 0 ? 1 : 0;
     Log("HEAT distortion effect %s at start", g_heatEffect.load() ? "on" : "off");
+    g_lockFocus = GetPrivateProfileIntW(L"VR", L"LockFocus", 0, ini.c_str()) != 0;
+    g_lockMouse = GetPrivateProfileIntW(L"VR", L"LockMouse", 0, ini.c_str()) != 0;
+    Log("FOCUS Lock focus %s, Lock mouse %s at start", g_lockFocus.load() ? "On" : "Off", g_lockMouse.load() ? "On" : "Off");
     XrPictureSet(static_cast<int>(GetPrivateProfileIntW(L"VR", L"Picture", 0, ini.c_str())));
     g_labProbes = GetPrivateProfileIntW(L"VR", L"LabProbes", 0, ini.c_str()) != 0;
     XrSetStatsEvery(g_labProbes.load() ? 5000u : 30000u);
@@ -4494,6 +4722,7 @@ static DWORD WINAPI ProbeThread(void*) {
                         const uint64_t fr = n;
                         if (fr && submits) Log("GPUBUSY per game frame: busy %.2f ms, span %.2f ms, %.1f submissions; all of this queue, mod's included, not the compositor", busyMs / fr, spanMs / fr, static_cast<double>(submits) / fr);
                     }
+                    LogFocusStats();
                     LogMemory();
                     LogHeaps(static_cast<double>(n));
                     LogThreads();

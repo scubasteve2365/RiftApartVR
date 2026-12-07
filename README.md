@@ -58,7 +58,7 @@ No gamepad at hand? Press **Insert** on the keyboard to open and close the menu 
 | Setting | What it does |
 |---|---|
 | Clank's Space & Frame Warp | Depth Based is the default. Off draws both eyes every frame. Depth Based draws one eye each frame and rebuilds the other from its own last picture, moved with the game's depth and motion, for a big speed-up; moving things such as Ratchet come from the eye drawn that frame, and DLSS is given corrected motion so they do not trail. Needs DLSS |
-| Optimize game graphics for frame rate | Press A to set the game's own graphics the way a new install does. Applies right away |
+| Optimize game graphics for frame rate | Press A to set the game's own graphics for VR (the list is under [Game settings](#game-settings)). Most apply right away; ray tracing, the game's frame generation, textures and shadows change when you restart the game, and the row says so |
 | Frame generation | Off, 2X or 3X. Adds made-up frames between real ones for smoother motion, using OFXR-BRIDGE in the `ofxr` folder. Costs some latency. Off by default. Turning it on from Off needs a restart of the game, since OFXR can only load at start. Switching between 2X and 3X, and Off, work at once; after Off, a restart frees the small cost of OFXR sitting idle |
 | Frame generation type | Optical flow tracks motion in the picture itself, works on any card and is the usual choice. DLSS-G is NVIDIA's frame generation, for RTX 40 and 50 cards; it costs more. Hybrid is optical flow helped by the game's own motion vectors, and takes effect at the next launch. DLSS-G and Hybrid need DLSS chosen in the game |
 | Optical flow quality | Fast, Medium or Slow. Slow tracks motion best and costs the most |
@@ -78,6 +78,8 @@ Frame generation and Clank's Space & Frame Warp cannot be used together. Whichev
 | Cutscenes on a screen | Zoomed shots puts very zoomed in cutscene shots on a screen and the rest in 3D. All puts every cutscene on a screen. Never keeps them all in 3D |
 | Heat Distortion Effect | The wavy heat shimmer the game puts over hot places such as lava. It bends the world as you look around, which is uncomfortable in VR. Off (the default) removes it from your view; On shows it as the game draws it |
 | Menu sound | The menu's click: Off, Low, Medium or High |
+| Lock focus | For keyboard and mouse. Off by default. Stops other programs and pop-ups from taking Windows focus away from the game, which can leave your keys going to another window and Ratchet running on his own. Alt+Tab and the Windows key still work. `LockFocus=1` in `RiftApartVR.ini` |
+| Lock mouse | For keyboard and mouse. Off by default. Keeps the mouse pointer inside the game window while you play, so a click cannot land on another window and take your keys away. The pointer is let go while the mod menu is open and when you Alt+Tab away. `LockMouse=1` in `RiftApartVR.ini` |
 
 ### Developer
 
@@ -91,7 +93,13 @@ Frame generation and Clank's Space & Frame Warp cannot be used together. Whichev
 
 ## Game settings
 
-The first time the mod runs it sets these for you: Ambient Occlusion and Screen Space Reflections off, Film Grain and Motion Blur lowest, Vignette, Chromatic Aberration, Bloom and Depth of Field off, Level of Detail, Traffic, Hair and Particles low. You can change them afterwards in the game's menus. To put them back, use **Optimize game graphics for frame rate** on the mod menu's Performance page. It applies right away.
+The first time the mod runs it sets these for you, and **Optimize game graphics for frame rate** on the mod menu's Performance page sets them again:
+
+- **Off:** ray-traced reflections, shadows and ambient occlusion, the game's own frame generation, ambient occlusion, screen space reflections, depth of field, bloom, vignette, chromatic aberration, lens flares, screen effects and screen shake. Film grain and motion blur at their lowest.
+- **Low:** shadows, level of detail, traffic, hair and particle lighting.
+- **Medium:** textures. Texture filtering 4x.
+
+You can change them afterwards in the game's menus. Ray tracing and the game's frame generation make one eye flicker in VR, so keep those off.
 
 The rest are yours to set in the game's own Graphics and Display menus. Names can differ slightly in your language.
 
@@ -100,7 +108,7 @@ The rest are yours to set in the game's own Graphics and Display menus. Names ca
 | Upscale method | NVIDIA DLSS on RTX cards | DLSS works in both eyes and is the fastest way to a sharp picture. Clank's Space & Frame Warp Depth Based, DLSS-G and Hybrid need it |
 | Upscale quality | Performance, or Balanced / Quality if you have headroom | Sets each eye's internal resolution |
 | **Texture Quality** | **Medium or High, not Ultra** | Ultra makes the game load textures in and out as you move, which costs the CPU several milliseconds every frame in VR, even with plenty of video memory |
-| Texture Filtering | 16x is fine | Very cheap |
+| Texture Filtering | 4x (the mod's choice) or 16x | Very cheap |
 | Frame Generation (the game's own) | Off | The game's frame generation works on the flat picture, not the headset. Use the mod's instead |
 | Ray-traced reflections, shadows and ambient occlusion | Off | Not supported in VR by this mod |
 | Dynamic Resolution | Off | The headset sets resolution |
@@ -128,6 +136,8 @@ The settings above were used for testing on an RTX 5090 with a Pimax Dream Air a
 - One scripted ride can hang the GPU when its zoomed in cutscene shots are drawn in 3D. Cutscenes on a screen is set to Zoomed shots by default, which avoids it.
 - **PS5 DualSense:** support is added but untested. The mod reads the DualSense itself, so clicking both sticks opens the menu. If the DualSense gives you trouble, turn on Steam Input for the game (in Steam: right click the game, Properties, Controller, Enable Steam Input). Steam then shows it to the game as an Xbox controller, which works with the mod, but the game shows Xbox buttons and you lose the DualSense rumble and trigger effects.
 - **HDR:** the mod turns the game's HDR off when it starts, because HDR makes splash screens and menus black in the headset. If you turn HDR back on in the game's menu while playing, menus go black again until you restart the game.
+- **OpenXR Toolkit:** please turn it off while you play this mod (in its Companion app, or uninstall it). A player whose game dropped back to the desktop as VR started had it installed. Since 1.3.2 the mod switches OpenXR Toolkit off for this game only, but that fix is not fully tested. The mod also writes every OpenXR add-on it finds into its log.
+- **Keyboard and mouse: keys stop working, Ratchet keeps running.** Another window took Windows focus (a pop-up, a notification, a stray click beside the game window), so your keys go to that window while the game keeps running in the headset. Alt+Tab back to the game, then tap the stuck key. To stop it happening, turn on **Lock focus** and **Lock mouse** on the mod menu's Options page. Since 1.3.2 the log has a `FOCUS` line naming the program that took focus.
 - If something goes wrong, the log is `RiftApartVR.log` in the game folder, with earlier ones in `vrlab_logs`. Please attach it to an issue.
 
 ## Support

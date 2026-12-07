@@ -94,8 +94,67 @@ static bool Fn(const char* name, T& out) {
     return true;
 }
 
+// ---- OpenXR add-ons (implicit API layers), 1.3.2. Every add-on Windows lists is logged at VR start, so a player's log names them.
+// Add-ons in `DisableXrLayers` (ini, comma separated layer names) are switched off for this game's process only, through the
+// layer's own off switch (`disable_environment` in its manifest); other games keep them. Default: OpenXR Toolkit, whose layer was
+// loaded in a player's log that stopped right after the VR session began (soapysmith, Quest 3, VDXR, 1.3.1, 2026-11-16). ----
+static std::string JsonString(const std::string& text, const char* key) {
+    const std::string k = std::string("\"") + key + "\"";
+    size_t i = text.find(k);
+    if (i == std::string::npos) return {};
+    i = text.find(':', i + k.size());
+    if (i == std::string::npos) return {};
+    i = text.find('"', i);
+    if (i == std::string::npos) return {};
+    const size_t e = text.find('"', i + 1);
+    return e == std::string::npos ? std::string() : text.substr(i + 1, e - i - 1);
+}
+static void XrLayersAtStart(const std::wstring& ini) {
+    wchar_t listW[1024] = {};
+    GetPrivateProfileStringW(L"VR", L"DisableXrLayers", L"XR_APILAYER_MBUCCHIA_toolkit", listW, 1024, ini.c_str());
+    char list[1024] = {};
+    WideCharToMultiByte(CP_UTF8, 0, listW, -1, list, sizeof(list), nullptr, nullptr);
+    const std::string off = std::string(",") + list + ",";
+    int count = 0;
+    const struct { HKEY root; const char* name; } roots[] = {{HKEY_LOCAL_MACHINE, "HKLM"}, {HKEY_CURRENT_USER, "HKCU"}};
+    for (const auto& r : roots) {
+        HKEY key = nullptr;
+        if (RegOpenKeyExW(r.root, L"SOFTWARE\\Khronos\\OpenXR\\1\\ApiLayers\\Implicit", 0, KEY_READ, &key) != ERROR_SUCCESS) continue;
+        for (DWORD i = 0; i < 64; ++i) {
+            wchar_t path[1024];
+            DWORD pathLen = 1024, type = 0, value = 0, size = sizeof(value);
+            if (RegEnumValueW(key, i, path, &pathLen, nullptr, &type, reinterpret_cast<BYTE*>(&value), &size) != ERROR_SUCCESS) break;
+            ++count;
+            std::string text;
+            if (FILE* f = _wfopen(path, L"rb")) {
+                char buf[4096];
+                size_t n;
+                while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && text.size() < 65536) text.append(buf, n);
+                fclose(f);
+            }
+            char pathA[1024] = {};
+            WideCharToMultiByte(CP_UTF8, 0, path, -1, pathA, sizeof(pathA), nullptr, nullptr);
+            const std::string name = JsonString(text, "name"), lib = JsonString(text, "library_path"), disableEnv = JsonString(text, "disable_environment");
+            const bool listed = !name.empty() && off.find("," + name + ",") != std::string::npos;
+            const char* state = value != 0 ? "off in the registry" : text.empty() ? "manifest missing" : "on";
+            if (listed && value == 0 && !disableEnv.empty()) {
+                SetEnvironmentVariableA(disableEnv.c_str(), "1");
+                state = "TURNED OFF for this game (DisableXrLayers)";
+            } else if (listed && value == 0) {
+                state = "on, listed in DisableXrLayers but it has no off switch";
+            }
+            Log("XR add-on %s %s: %s, library %s, manifest %s", r.name, name.empty() ? "(no name)" : name.c_str(), state, lib.c_str(), pathA);
+        }
+        RegCloseKey(key);
+    }
+    char enable[512] = {};
+    if (GetEnvironmentVariableA("XR_ENABLE_API_LAYERS", enable, sizeof(enable))) Log("XR add-ons asked for by XR_ENABLE_API_LAYERS: %s", enable);
+    Log("XR add-ons listed by Windows: %d", count);
+}
+
 bool XrInit(const wchar_t* dir) {
     if (g_inst) return true;
+    XrLayersAtStart(std::wstring(dir) + L"RiftApartVR.ini");
     {
         // OFXR frame generation, off unless chosen. An OpenXR layer in its own folder, turned on for this process only, the
         // way a launcher would, with no tray program. GPL-3.0, so it stays a separate program in its own folder, with its licence and source link.
