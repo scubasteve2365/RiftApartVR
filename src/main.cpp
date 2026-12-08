@@ -32,8 +32,8 @@
 #include <string>
 #include <vector>
 
-#define BUILD_NUMBER 136
-#define MOD_VERSION "1.3.3"
+#define BUILD_NUMBER 137
+#define MOD_VERSION "1.3.4"
 #define MOD_WIDEN2(x) L##x
 #define MOD_WIDEN(x) MOD_WIDEN2(x)
 #define MOD_VERSION_W MOD_WIDEN(MOD_VERSION)  // one version number: the menu label had stayed at 1.2.4 through 1.3
@@ -2177,9 +2177,36 @@ static std::atomic<uint64_t> g_focusDropped{0};
 // Lock focus keeps other programs from taking the foreground (LockSetForegroundWindow); Lock mouse keeps the pointer inside the
 // game window (ClipCursor) while the game is really in front. Both act only while VR is on; Alt+Tab and the Windows key still work.
 static std::atomic<bool> g_lockFocus{false}, g_lockMouse{false};
+static DWORD g_padThreadId = 0;
 static std::atomic<bool> g_focusRelock{false}, g_clipDirty{false}, g_clipOn{false}, g_clipReleasedByWindow{false};
 static std::atomic<uint64_t> g_lockCalls{0}, g_lockFails{0}, g_lockHeld{0}, g_unlockCalls{0}, g_clipCalls{0}, g_clipFails{0}, g_unclipCalls{0};
 static RECT g_clipBefore{};  // the clip in place before Lock mouse first clipped (the game clips to its window in play), put back when the setting goes Off
+// 1.3.4 build 137: a player's 1.3.3 log showed every focus loss starting at the Windows taskbar (Shell_TrayWnd). The game window
+// reached under the taskbar, so the window-sized clip still let the pointer sit on the taskbar, and a right click (aim) opened the
+// taskbar menu. Now, while the game clips the pointer itself (play), Lock mouse holds it in a small box at the window's middle; while
+// the game does not (its menus) it holds it in the window minus the taskbar (the monitor's work area). The game's own ClipCursor calls
+// are swapped for the mod's rectangle while Lock mouse holds the pointer, so the game cannot widen it again.
+static constexpr LONG kClipBox = 64;
+using ClipCursorFn = BOOL(WINAPI*)(const RECT*);
+static ClipCursorFn g_origClipCursor;
+static std::atomic<bool> g_gameClips{false}, g_lockBoxOn{false};
+static RECT g_gameClipRect{}, g_lockRect{};
+static std::atomic<uint64_t> g_gameClipCalls{0}, g_gameClipSwapped{0};
+static BOOL RealClip(const RECT* r) { return g_origClipCursor ? g_origClipCursor(r) : ClipCursor(r); }
+static BOOL WINAPI HookClipCursor(const RECT* r) {
+    if (GetCurrentThreadId() != g_padThreadId) {  // the game's own call
+        ++g_gameClipCalls;
+        if (r) g_gameClipRect = *r;
+        const bool had = g_gameClips.exchange(r != nullptr);
+        if (had != (r != nullptr)) g_clipDirty = true;
+        if (g_clipOn.load()) {
+            ++g_gameClipSwapped;
+            const RECT k = g_lockRect;
+            return RealClip(&k);
+        }
+    }
+    return RealClip(r);
+}
 using GetWindowFn = HWND(WINAPI*)();
 static GetWindowFn g_origGetForeground, g_origGetActive, g_origGetFocus;
 static HWND WINAPI HookGetForeground() {
@@ -2220,7 +2247,7 @@ static LRESULT CALLBACK FocusWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_focusRelock = true;  // Windows drops the foreground lock on Alt or a click: lock again as soon as the game is back
             g_clipDirty = true;
         } else if (g_clipOn.exchange(false)) {
-            ClipCursor(nullptr);  // let the pointer go at once when the game leaves the front (Alt+Tab, Windows key)
+            RealClip(nullptr);  // let the pointer go at once when the game leaves the front (Alt+Tab, Windows key)
             ++g_unclipCalls;
             g_clipReleasedByWindow = true;
         }
@@ -2260,6 +2287,12 @@ static void InstallFocusFix() {
     MH_EnableHook(GetProcAddress(u, "GetForegroundWindow"));
     MH_EnableHook(GetProcAddress(u, "GetActiveWindow"));
     MH_EnableHook(GetProcAddress(u, "GetFocus"));
+    {
+        void* cc = reinterpret_cast<void*>(GetProcAddress(u, "ClipCursor"));
+        const MH_STATUS a = MH_CreateHook(cc, reinterpret_cast<void*>(&HookClipCursor), reinterpret_cast<void**>(&g_origClipCursor));
+        const MH_STATUS b = a == MH_OK ? MH_EnableHook(cc) : a;
+        Log("MOUSE clip hook %s", MH_StatusToString(b));
+    }
     g_origWndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&FocusWndProc)));
     g_keepFocus = true;
     Log("FOCUS fix on, window %p", g);
@@ -2571,42 +2604,86 @@ static void FocusTick() {
         locked = false;
         Log("FOCUS lock off (%s), unlock %s", !g_lockFocus.load() ? "setting Off" : "VR off", ok ? "done" : "not needed, Windows had dropped it");
     }
-    // Lock mouse: clip the pointer to the game window's client area while the game is really in front and the mod menu is closed.
+    // Lock mouse: while the game is really in front and the mod menu is closed, hold the pointer in a small box at the middle of
+    // the game window when the game clips it itself (play), else in the window minus the taskbar (1.3.4 build 137).
     static ULONGLONG lastClip = 0;
+    static int clipLines = 0;
+    static bool areaLogged = false;
     const bool wantClip = g_lockMouse.load() && vr && front && !g_menuOpen.load();
     if (g_clipReleasedByWindow.exchange(false)) Log("MOUSE free (the game left the front)");
     if (wantClip) {
-        if (!g_clipOn.load() || g_clipDirty.exchange(false) || now - lastClip >= 1000) {
+        if (!g_clipOn.load() || g_clipDirty.exchange(false) || now - lastClip >= 250) {
             lastClip = now;
             RECT r{};
             if (GetClientRect(g, &r) && r.right > r.left && r.bottom > r.top) {
-                POINT a{r.left, r.top}, b{r.right, r.bottom};
-                ClientToScreen(g, &a);
-                ClientToScreen(g, &b);
-                const RECT s{a.x, a.y, b.x, b.y};
-                ++g_clipCalls;
-                if (!g_clipOn.load()) GetClipCursor(&g_clipBefore);
-                if (ClipCursor(&s)) {
-                    if (!g_clipOn.exchange(true)) Log("MOUSE locked to the game window, screen %ld,%ld to %ld,%ld", s.left, s.top, s.right, s.bottom);
-                } else {
-                    const DWORD e = GetLastError();
-                    if (g_clipFails.fetch_add(1) < 5) Log("MOUSE lock call failed, error %lu", e);
+                POINT pa{r.left, r.top}, pb{r.right, r.bottom};
+                ClientToScreen(g, &pa);
+                ClientToScreen(g, &pb);
+                const RECT win{pa.x, pa.y, pb.x, pb.y};
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                const bool haveMon = GetMonitorInfoW(MonitorFromWindow(g, MONITOR_DEFAULTTONEAREST), &mi) != 0;
+                if (!areaLogged && haveMon) {
+                    areaLogged = true;
+                    RECT tb{};
+                    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+                    const bool haveTb = tray && GetWindowRect(tray, &tb);
+                    Log("MOUSE screen: game window %ld,%ld to %ld,%ld; monitor %ld,%ld to %ld,%ld; work area (no taskbar) %ld,%ld to %ld,%ld; taskbar %s %ld,%ld to %ld,%ld",
+                        win.left, win.top, win.right, win.bottom, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom,
+                        mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom, haveTb ? (IsWindowVisible(tray) ? "visible" : "hidden") : "not found",
+                        tb.left, tb.top, tb.right, tb.bottom);
+                }
+                const bool box = g_gameClips.load();
+                RECT s{};
+                if (box) {
+                    LONG cx = (win.left + win.right) / 2, cy = (win.top + win.bottom) / 2;
+                    if (haveMon) {  // keep the box on screen and off the taskbar, even for a window larger than the monitor
+                        cx = std::clamp(cx, mi.rcWork.left + kClipBox / 2, mi.rcWork.right - kClipBox / 2);
+                        cy = std::clamp(cy, mi.rcWork.top + kClipBox / 2, mi.rcWork.bottom - kClipBox / 2);
+                    }
+                    s = RECT{cx - kClipBox / 2, cy - kClipBox / 2, cx + kClipBox / 2, cy + kClipBox / 2};
+                } else if (!haveMon || !IntersectRect(&s, &win, &mi.rcWork)) {
+                    s = win;
+                }
+                const bool changed = !g_clipOn.load() || !EqualRect(&s, &g_lockRect) || box != g_lockBoxOn.load();
+                RECT cur{};
+                GetClipCursor(&cur);
+                if (changed || !EqualRect(&cur, &s)) {
+                    ++g_clipCalls;
+                    if (!g_clipOn.load()) GetClipCursor(&g_clipBefore);
+                    g_lockRect = s;
+                    if (RealClip(&s)) {
+                        const bool wasBox = g_lockBoxOn.exchange(box);
+                        if (box && (!wasBox || !g_clipOn.load())) SetCursorPos((s.left + s.right) / 2, (s.top + s.bottom) / 2);
+                        g_clipOn = true;
+                        if (changed && clipLines < 200) {
+                            ++clipLines;
+                            Log("MOUSE locked to %s, screen %ld,%ld to %ld,%ld", box ? "a small box at the middle of the game window (game in play)" : "the game window minus the taskbar (game menu)",
+                                s.left, s.top, s.right, s.bottom);
+                        }
+                    } else {
+                        const DWORD e = GetLastError();
+                        if (g_clipFails.fetch_add(1) < 5) Log("MOUSE lock call failed, error %lu", e);
+                    }
                 }
             }
         }
     } else if (g_clipOn.exchange(false)) {
-        // Setting turned Off while the game is in front: put back the game's own clip; otherwise let the pointer go.
-        ClipCursor(!g_lockMouse.load() && vr && front ? &g_clipBefore : nullptr);
+        // Lock mouse no longer holds the pointer while the game is in front: give the game back its own clip; otherwise let the pointer go.
+        const RECT gr = g_gameClipRect;
+        RealClip(vr && front && g_gameClips.load() ? &gr : nullptr);
+        g_lockBoxOn = false;
         ++g_unclipCalls;
         Log("MOUSE free (%s)", !g_lockMouse.load() ? "setting Off" : !vr ? "VR off" : !front ? "game not in front" : "mod menu open");
     }
 }
 static void LogFocusStats() {
-    Log("FOCUS stats: game in front %s, focus losses hidden from the game %llu, game key events raw %llu messages %llu; Lock focus %s (lock calls %llu, held already %llu, failed %llu, unlock calls %llu); Lock mouse %s (clip calls %llu, failed %llu, release calls %llu)",
+    Log("FOCUS stats: game in front %s, focus losses hidden from the game %llu, game key events raw %llu messages %llu; Lock focus %s (lock calls %llu, held already %llu, failed %llu, unlock calls %llu); Lock mouse %s (clip calls %llu, failed %llu, release calls %llu, game clip calls %llu, swapped %llu, game clipping now %s)",
         g_focusFront ? "yes" : "NO", static_cast<unsigned long long>(g_focusDropped.load()), static_cast<unsigned long long>(g_gameKeysRaw.load()),
         static_cast<unsigned long long>(g_gameKeysMsg.load()), g_lockFocus.load() ? "On" : "Off", static_cast<unsigned long long>(g_lockCalls.load()),
         static_cast<unsigned long long>(g_lockHeld.load()), static_cast<unsigned long long>(g_lockFails.load()), static_cast<unsigned long long>(g_unlockCalls.load()), g_lockMouse.load() ? "On" : "Off",
-        static_cast<unsigned long long>(g_clipCalls.load()), static_cast<unsigned long long>(g_clipFails.load()), static_cast<unsigned long long>(g_unclipCalls.load()));
+        static_cast<unsigned long long>(g_clipCalls.load()), static_cast<unsigned long long>(g_clipFails.load()), static_cast<unsigned long long>(g_unclipCalls.load()),
+        static_cast<unsigned long long>(g_gameClipCalls.load()), static_cast<unsigned long long>(g_gameClipSwapped.load()), g_gameClips.load() ? "yes" : "no");
     Log("FOCUS keys: stuck keys released %llu; Block Windows key %s (presses blocked %llu); the game holds now: %s", static_cast<unsigned long long>(g_keysReleased.load()),
         g_blockWinKey.load() ? "On" : "Off", static_cast<unsigned long long>(g_winBlocked.load()), HeldList().c_str());
 }
@@ -3044,7 +3121,7 @@ static void MenuItemText(MenuItem item, wchar_t (&name)[64], wchar_t (&value)[64
     case kItemLockMouse:
         wcscpy_s(name, L"Lock mouse");
         wcscpy_s(value, g_lockMouse.load() ? L"On" : L"Off");
-        *tip = L"For keyboard and mouse. Keeps the mouse pointer inside the game window while you play, so a click cannot land on another window and take your keys away. Let go while this menu is open and when you Alt+Tab away.";
+        *tip = L"For keyboard and mouse. Holds the mouse pointer at the middle of the game window while you play, so a click cannot land on the taskbar or another window and take your keys away. Let go while this menu is open and when you Alt+Tab away.";
         break;
     case kItemBlockWin:
         wcscpy_s(name, L"Block Windows key");
@@ -3747,6 +3824,7 @@ static void PollPad() {
 }
 
 static DWORD WINAPI PadThread(void*) {
+    g_padThreadId = GetCurrentThreadId();
     ULONGLONG lastTry = 0;
     for (;;) {
         Sleep(16);
